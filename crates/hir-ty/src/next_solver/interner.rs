@@ -2330,11 +2330,14 @@ mod tls_cache {
     use rustc_type_ir::search_graph::GlobalCache;
     use salsa::Revision;
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Cache {
         cache: GlobalCache<DbInterner<'static>>,
         revision: Revision,
         db_nonce: Nonce,
+        /// [`GC_EPOCH`] when this cache was started.
+        gc_epoch: u64,
     }
 
     impl Cache {
@@ -2343,6 +2346,7 @@ mod tls_cache {
                 cache: GlobalCache::new(),
                 revision: Revision::max(),
                 db_nonce: Nonce::invalid(),
+                gc_epoch: u64::MAX,
             }
         }
     }
@@ -2351,11 +2355,39 @@ mod tls_cache {
         static GLOBAL_CACHE: RefCell<Cache> = const { RefCell::new(Cache::default()) };
     }
 
+    /// Fork: bumped by every `collect_ty_garbage`, and part of the key of every
+    /// thread's solver cache.
+    ///
+    /// The cache holds interned types without a refcount, so the sweep frees
+    /// any of them nothing else holds. Upstream never sweeps without a revision
+    /// bump first (`AnalysisHost::trigger_garbage_collection`), and the bump is
+    /// what drops the cache. A host that sweeps *without* one — evicting LRU
+    /// memos with no query in flight, where the bump would only make the next
+    /// query re-verify everything — left each thread's cache keyed by an
+    /// unchanged `(nonce, revision)`, and the next solve on that thread read
+    /// freed types (a SEGFAULT in `instantiate_and_apply_query_response`). A
+    /// thread-local cannot be cleared from the sweeping thread, so the sweep
+    /// moves a global epoch instead and each thread drops its own cache the next
+    /// time it looks.
+    static GC_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+    /// Invalidate every thread's solver cache; see [`GC_EPOCH`].
+    pub(super) fn invalidate_all_after_gc() {
+        GC_EPOCH.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub(super) fn reinit_cache(db: &dyn HirDatabase) {
         GLOBAL_CACHE.with_borrow_mut(|handle| {
             let (db_nonce, revision) = db.nonce_and_revision();
-            if handle.revision != revision || db_nonce != handle.db_nonce {
-                *handle = Cache { cache: GlobalCache::default(), revision, db_nonce };
+            // Acquire pairs with the sweep's `SeqCst` increment: the sweep runs
+            // with no query in flight, and a thread that starts solving after
+            // it must see the new epoch before it reads its old cache.
+            let gc_epoch = GC_EPOCH.load(Ordering::Acquire);
+            if handle.revision != revision
+                || db_nonce != handle.db_nonce
+                || handle.gc_epoch != gc_epoch
+            {
+                *handle = Cache { cache: GlobalCache::default(), revision, db_nonce, gc_epoch };
             }
         })
     }
@@ -2366,8 +2398,10 @@ mod tls_cache {
         f: impl FnOnce(&mut GlobalCache<DbInterner<'db>>) -> T,
     ) -> T {
         if cfg!(debug_assertions) {
-            let get_state =
-                || GLOBAL_CACHE.with_borrow(|handle| (handle.db_nonce, handle.revision));
+            let get_state = || {
+                GLOBAL_CACHE
+                    .with_borrow(|handle| (handle.db_nonce, handle.revision, handle.gc_epoch))
+            };
             let old_state = get_state();
             reinit_cache(db);
             let new_state = get_state();
@@ -2440,6 +2474,11 @@ pub unsafe fn collect_ty_garbage() {
     gc.add_slice_storage::<super::region::RegionAssumptionsStorage>();
     gc.add_slice_storage::<super::ty::TysStorage>();
     gc.add_slice_storage::<crate::mir::ProjectionStorage>();
+
+    // Fork: every thread's solver cache holds types this sweep may free, with no
+    // refcount to keep them; without a revision bump before the sweep nothing
+    // else would drop those caches (see `tls_cache::GC_EPOCH`).
+    tls_cache::invalidate_all_after_gc();
 
     // SAFETY:
     //  - By our precondition, there are no unrecorded types.
